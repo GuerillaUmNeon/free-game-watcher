@@ -10,7 +10,7 @@ services:
       CHECK_INTERVAL: ${CHECK_INTERVAL:-900}
       DATABASE_PATH: /data/games.db
     volumes:
-      - ./data:/data
+      - ./data:/app/data
     init: true
     security_opt:
       - no-new-privileges:true
