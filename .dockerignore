@@ -1,0 +1,13 @@
+.git
+.github
+.pytest_cache
+__pycache__
+*.py[cod]
+.env
+data/*
+!data/.gitkeep
+tests
+README.md
+LICENSE
+CONTRIBUTING.md
+SECURITY.md
