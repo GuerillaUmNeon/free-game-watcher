@@ -7,6 +7,10 @@ import sqlite3
 import time
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
+import hashlib
+import re
+import xml.etree.ElementTree as ET
+from html import unescape
 
 DEFAULT_API_URL = "https://www.gamerpower.com/api/giveaways"
 API_URL = os.getenv("API_URL", DEFAULT_API_URL)
@@ -18,6 +22,16 @@ CHECK_INTERVAL = max(60, int(os.getenv("CHECK_INTERVAL", "900")))
 INITIAL_NOTIFY = os.getenv("INITIAL_NOTIFY", "false").lower() in {
     "1", "true", "yes", "on"
 }
+ENABLE_PRIME_GAMING = os.getenv(
+    "ENABLE_PRIME_GAMING", "false"
+).lower() in {"1", "true", "yes", "on"}
+
+PRIME_GAMING_FEED_URL = os.getenv(
+    "PRIME_GAMING_FEED_URL",
+    "https://feed.eikowagenknecht.com/lootscraper_amazon_game.xml",
+)
+
+PRIME_GAMING_CLAIM_URL = "https://luna.amazon.com/claims/home"
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -75,6 +89,74 @@ def fetch_games():
     return games
 
 
+def fetch_prime_gaming_games():
+    """Fetch downloadable PC game offers from the Prime Gaming RSS feed."""
+    request = Request(
+        PRIME_GAMING_FEED_URL,
+        headers={"User-Agent": "FreeGameWatcher/1.0 (+self-hosted)"},
+    )
+
+    with urlopen(request, timeout=30) as response:
+        root = ET.fromstring(response.read())
+
+    def child_text(element, name):
+        for child in element:
+            if child.tag.rsplit("}", 1)[-1] == name:
+                return "".join(child.itertext()).strip()
+        return ""
+
+    def child_link(element):
+        for child in element:
+            if child.tag.rsplit("}", 1)[-1] == "link":
+                return child.attrib.get("href") or (child.text or "").strip()
+        return ""
+
+    games = []
+
+    for entry in root.iter():
+        if entry.tag.rsplit("}", 1)[-1] not in {"item", "entry"}:
+            continue
+
+        title = child_text(entry, "title")
+        if not title:
+            continue
+
+        # The dedicated feed should contain only Amazon Prime PC games.
+        # Keep this check as an additional safeguard against loot entries.
+        match = re.match(
+            r"Amazon Prime\s*\(Game,\s*PC\)\s*-\s*(.+)",
+            title,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            continue
+
+        game_title = unescape(match.group(1)).strip()
+        if not game_title:
+            continue
+
+        feed_id = (
+            child_text(entry, "id")
+            or child_text(entry, "guid")
+            or child_link(entry)
+            or game_title
+        )
+
+        source_id = hashlib.sha256(
+            feed_id.encode("utf-8")
+        ).hexdigest()
+
+        games.append({
+            "id": source_id,
+            "title": game_title,
+            "platforms": "PC (downloadable)",
+            "end_date": "Check Amazon for claim deadline",
+            "open_giveaway_url": PRIME_GAMING_CLAIM_URL,
+            "_source": "prime",
+        })
+
+    return games
+
 def open_database():
     os.makedirs(os.path.dirname(DATABASE_PATH) or ".", exist_ok=True)
     connection = sqlite3.connect(DATABASE_PATH)
@@ -97,21 +179,29 @@ def publish_ntfy(game):
     platforms = str(game.get("platforms") or "PC")
     end_date = str(game.get("end_date") or "Not specified")
 
+    source = (
+        "Amazon Prime Gaming"
+        if game.get("_source") == "prime"
+        else "GamerPower"
+    )
+
     message = (
         f"{title}\n"
         f"Platforms: {platforms}\n"
-        f"Ends: {end_date}\n"
+        f"Claim deadline: {end_date}\n"
         f"Claim: {claim_url}\n\n"
-        "Source: GamerPower. Verify the offer terms before claiming."
+        f"Source: {source}"
     )
 
     headers = {
-        "Title": "New PC game giveaway",
+        "Title": f"New game giveaway: {source}",
         "Priority": "high",
         "Tags": "video_game,gift",
     }
+
     if NTFY_TOKEN:
         headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
+
     if claim_url.startswith(("https://", "http://")):
         headers["Click"] = claim_url
 
@@ -122,48 +212,75 @@ def publish_ntfy(game):
         headers=headers,
         method="POST",
     )
+
     with urlopen(request, timeout=30) as response:
         if response.status not in (200, 201):
             raise RuntimeError(f"ntfy returned HTTP {response.status}")
 
 
 def process_games(connection, games):
-    """Record new source IDs only after successful delivery (or quiet baseline)."""
-    is_empty = connection.execute(
-        "SELECT NOT EXISTS(SELECT 1 FROM seen_games)"
-    ).fetchone()[0]
+    """Record new games only after successful delivery or quiet baseline."""
 
     for game in games:
+        source = game.get("_source", "gamerpower")
         source_id = str(game["id"])
+
+        # Preserve existing GamerPower database IDs.
+        if source == "prime":
+            source_id = f"prime:{source_id}"
+            source_empty = connection.execute(
+                "SELECT NOT EXISTS("
+                "SELECT 1 FROM seen_games WHERE source_id LIKE 'prime:%'"
+                ")"
+            ).fetchone()[0]
+        else:
+            source_empty = connection.execute(
+                "SELECT NOT EXISTS(SELECT 1 FROM seen_games)"
+            ).fetchone()[0]
+
         already_seen = connection.execute(
             "SELECT 1 FROM seen_games WHERE source_id = ?",
             (source_id,),
         ).fetchone()
+
         if already_seen:
             continue
 
-        if is_empty and not INITIAL_NOTIFY:
+        if source_empty and not INITIAL_NOTIFY:
             connection.execute(
-                "INSERT OR IGNORE INTO seen_games (source_id, title) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO seen_games (source_id, title) "
+                "VALUES (?, ?)",
                 (source_id, str(game["title"])),
             )
             connection.commit()
-            logging.info("Initial baseline recorded: %s", game["title"])
+            logging.info(
+                "Initial %s baseline recorded: %s",
+                source,
+                game["title"],
+            )
             continue
 
         try:
             publish_ntfy(game)
         except Exception:
-            logging.exception("Notification failed for %s; will retry", game["title"])
+            logging.exception(
+                "Notification failed for %s; will retry",
+                game["title"],
+            )
             continue
 
         connection.execute(
-            "INSERT OR IGNORE INTO seen_games (source_id, title) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO seen_games (source_id, title) "
+            "VALUES (?, ?)",
             (source_id, str(game["title"])),
         )
         connection.commit()
-        logging.info("Notification sent: %s", game["title"])
-        is_empty = False
+
+        logging.info(
+            "%s notification sent: %s",
+            source,
+            game["title"],
+        )
 
 
 def main():
@@ -177,6 +294,14 @@ def main():
             games = fetch_games()
             logging.info("Fetched %d active PC game listings", len(games))
             process_games(connection, games)
+
+            if ENABLE_PRIME_GAMING:
+                prime_games = fetch_prime_gaming_games()
+                logging.info(
+                    "Fetched %d Prime Gaming PC game listings",
+                    len(prime_games),
+                )
+                process_games(connection, prime_games)
         except Exception:
             logging.exception("Giveaway check failed")
         time.sleep(CHECK_INTERVAL)
