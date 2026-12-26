@@ -152,6 +152,38 @@ def fetch_games():
 
     return games
 
+def extract_image_url(entry):
+    """Extract an image URL from common RSS image formats."""
+
+    for element in entry.iter():
+        tag = element.tag.rsplit("}", 1)[-1].lower()
+
+        # Standard RSS enclosure and media RSS fields
+        if tag in {"enclosure", "thumbnail", "content", "image"}:
+            url = (
+                element.attrib.get("url")
+                or element.attrib.get("href")
+                or (element.text or "").strip()
+            )
+
+            if url.startswith(("https://", "http://")):
+                return url
+
+        # Image embedded in an HTML description
+        if tag in {"description", "encoded", "summary"}:
+            content = "".join(element.itertext())
+            match = re.search(
+                r'<img[^>]+src=["\']([^"\']+)["\']',
+                content,
+                re.IGNORECASE,
+            )
+
+            if match:
+                url = unescape(match.group(1))
+                if url.startswith(("https://", "http://")):
+                    return url
+
+    return ""
 
 # --------------------------------------------------
 # Prime Gaming / Amazon Luna
@@ -222,26 +254,12 @@ def fetch_prime_gaming_games():
             feed_id.encode("utf-8")
         ).hexdigest()
 
-        # Extract an available image.
-        image_url = ""
+        image_url = extract_image_url(entry)
 
-        for element in entry.iter():
-
-            tag = element.tag.rsplit("}", 1)[-1].lower()
-
-            if tag == "enclosure":
-
-                image_url = element.attrib.get("url", "")
-
-                if image_url:
-                    break
-
-            if tag == "image" and element.text:
-
-                image_url = element.text.strip()
-
-                if image_url:
-                    break
+        if image_url:
+            logging.info("Prime Gaming image found for %s: %s", game_title, image_url)
+        else:
+            logging.warning("No image found for Prime Gaming game: %s", game_title)
 
         games.append({
             "id": source_id,
@@ -338,9 +356,13 @@ def publish_ntfy(game):
     if claim_url.startswith(("https://", "http://")):
         headers["Click"] = claim_url
 
-    # Attach a game image when the source provides one.
     if image_url.startswith(("https://", "http://")):
         headers["Attach"] = image_url
+        headers["Filename"] = "game-cover.jpg"
+
+        logging.info("Attaching game image: %s", image_url)
+    else:
+        logging.warning("No valid image URL for: %s", title)
 
     topic_path = quote(NTFY_TOPIC, safe="")
 
